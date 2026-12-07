@@ -663,7 +663,7 @@
         <div class="card hidden" id="compCard">
             <div class="comp-header">
                 <div>
-                    <div class="progress-title">Compensation Package</div>
+                    <div class="progress-title">NVIDIA Compensation</div>
                     <div class="progress-subtitle" id="compSub"></div>
                 </div>
                 <span class="badge badge-comp">Schwab RSUs</span>
@@ -687,7 +687,6 @@
                 </div>
             </div>
             <div class="comp-next" id="compNext"></div>
-            <div class="comp-next hidden" id="compAwards"></div>
         </div>
 
         <!-- Payment schedule -->
@@ -790,12 +789,21 @@ function getVestingEvents(sch) {
 }
 
 function getCompEvents(sch) {
-    return getCompGrants(sch).flatMap(grant => (grant.events || []).map((event, index) => ({
-        ...event,
-        grantLabel: grant.label,
-        approvalPending: grant.approvalPending,
-        installment: index
-    })));
+    const byDate = new Map();
+    for (const grant of getCompGrants(sch)) {
+        for (const event of grant.events || []) {
+            const vest = byDate.get(event.d) || { d: event.d, s: 0, targetDollars: 0 };
+            if (Number.isFinite(event.s)) {
+                vest.s += event.s;
+            } else {
+                vest.targetDollars += event.a || 0;
+            }
+            vest.sharesEstimated ||= Boolean(event.sharesEstimated || grant.approvalPending);
+            vest.dateEstimated ||= event.confirmed === false;
+            byDate.set(event.d, vest);
+        }
+    }
+    return [...byDate.values()].sort((a, b) => a.d.localeCompare(b.d));
 }
 
 function getCompGrants(sch) {
@@ -804,14 +812,17 @@ function getCompGrants(sch) {
 }
 
 function compVestValue(event, price) {
-    return Number.isFinite(event.s) ? event.s * price : (event.a || 0);
+    return Number.isFinite(event.s) ? event.s * price + (event.targetDollars || 0) : (event.a || 0);
 }
 
 function compVestSharesLabel(event, price) {
-    if (Number.isFinite(event.s)) {
-        return `${fmtShares(event.s)} ${event.sharesEstimated ? 'modeled ' : ''}RSUs @ ${fmtPrice(price)}`;
+    const targetDollars = event.targetDollars || 0;
+    if (targetDollars > 0 && price <= 0) {
+        return event.s > 0 ? `${fmtShares(event.s)} RSUs + ${fmtFull(targetDollars)} RSU target` : `${fmtFull(targetDollars)} RSU target`;
     }
-    return price > 0 ? `~${fmtShares(compVestValue(event, price) / price)} indicative RSUs @ ${fmtPrice(price)}` : '';
+    const shares = event.s + (targetDollars > 0 ? targetDollars / price : 0);
+    const approximate = event.sharesEstimated || targetDollars > 0 ? '~' : '';
+    return `${approximate}${fmtShares(shares)} RSUs @ ${fmtPrice(price)}`;
 }
 
 function getCompSummary(sch, price, asOf = today()) {
@@ -822,10 +833,8 @@ function getCompSummary(sch, price, asOf = today()) {
         ? (comp.priorBaseSalary || 0)
         : (comp.baseSalary || 0);
     const grants = getCompGrants(sch);
-    const events = [...getCompEvents(sch)].sort((a, b) => a.d.localeCompare(b.d));
+    const events = getCompEvents(sch);
     const futureEvents = events.filter(event => parseDate(event.d) > asOf);
-    const nextDate = futureEvents[0]?.d;
-    const nextVests = futureEvents.filter(event => event.d === nextDate);
     const annualRsu = grants.reduce((annual, grant) => {
         const grantEvents = grant.events || [];
         if (!grantEvents.some(event => parseDate(event.d) > asOf)) return annual;
@@ -837,12 +846,10 @@ function getCompSummary(sch, price, asOf = today()) {
     return {
         baseSalary,
         events,
-        grants,
         annualComp,
         dailyPackage: annualComp / DAYS_PER_YEAR,
         quarterlyValue: annualRsu / 4,
-        nextDate,
-        nextVests,
+        nextVest: futureEvents[0],
         pastCount: events.length - futureEvents.length,
         totalCount: events.length
     };
@@ -952,8 +959,8 @@ function getStatus(sch, price, asOf = today()) {
                 event,
                 value: (event.s || 0) * price + eventCash(sch, event)
             })),
-        ...getCompEvents(sch)
-            .filter(event => (event.s ?? event.a ?? 0) > 0)
+        ...(comp?.events || [])
+            .filter(event => event.s > 0 || event.targetDollars > 0)
             .map(event => ({
                 type: 'comp',
                 d: event.d,
@@ -1059,7 +1066,7 @@ function render() {
 
         const details = s.nextPayout.items.map(item => {
             if (item.type === 'comp') {
-                return [item.event.grantLabel || 'Schwab RSU', compVestSharesLabel(item.event, price)].filter(Boolean).join(' · ');
+                return `NVIDIA · ${compVestSharesLabel(item.event, price)}`;
             }
 
             const event = item.event;
@@ -1067,8 +1074,8 @@ function render() {
             const escrowShares = event.escrowShares || 0;
             const baseShares = event.baseShares ?? Math.max(0, (event.s || 0) - escrowShares);
             let text = escrowShares > 0
-                ? `Acquisition vest · ${fmtShares(baseShares)} vest shares + ${fmtShares(escrowShares)} escrow shares @ ${fmtPrice(price)}`
-                : `Acquisition vest · ${fmtShares(event.s)} shares @ ${fmtPrice(price)}`;
+                ? `Gretel · ${fmtShares(baseShares)} vest shares + ${fmtShares(escrowShares)} escrow shares @ ${fmtPrice(price)}`
+                : `Gretel · ${fmtShares(event.s)} shares @ ${fmtPrice(price)}`;
             if (netCash > 0) text += ` + ${fmtM(netCash)} cash`;
             return text;
         }).join('  +  ');
@@ -1101,47 +1108,17 @@ function render() {
         const comp = s.comp;
         const firstEvent = comp.events[0];
         document.getElementById('compSub').textContent =
-            `${fmtFull(comp.baseSalary)} base · ${comp.grants.length} award${comp.grants.length === 1 ? '' : 's'} in the vesting schedule`;
+            `${fmtFull(comp.baseSalary)} base + quarterly RSUs`;
         document.getElementById('compAnnual').textContent = fmtM(comp.annualComp);
         document.getElementById('compDaily').textContent = fmtFull(Math.round(comp.dailyPackage));
         document.getElementById('compQuarterly').textContent = fmtFull(comp.quarterlyValue);
         document.getElementById('compFirstVest').textContent = firstEvent
             ? parseDate(firstEvent.d).toLocaleDateString('en-US', { month: 'short', day: 'numeric' })
             : '—';
-        const nextVest = comp.nextVests.reduce((total, event) => ({
-            shares: total.shares + (event.s || 0),
-            value: total.value + compVestValue(event, price)
-        }), { shares: 0, value: 0 });
-        const shareEstimate = comp.nextVests.some(event => event.sharesEstimated || event.approvalPending);
-        const nextShares = comp.nextVests.every(event => Number.isFinite(event.s))
-            ? ` · ${shareEstimate ? '~' : ''}${fmtShares(nextVest.shares)} RSUs` : '';
-        document.getElementById('compNext').textContent = comp.nextDate
-            ? `Next RSU vest ${fmtDate(parseDate(comp.nextDate))}${nextShares} · ${fmtFull(nextVest.value)} estimated value`
+        const nextVest = comp.nextVest;
+        document.getElementById('compNext').textContent = nextVest
+            ? `Next RSU vest ${fmtDate(parseDate(nextVest.d))} · ${compVestSharesLabel(nextVest, price)} · ${fmtFull(compVestValue(nextVest, price))}`
             : 'All scheduled compensation vests complete';
-
-        const snapshot = schedule.comp.unvestedSnapshot;
-        const awardDetails = comp.grants.map(grant => {
-            const shares = grant.shareCount ? `${fmtShares(grant.shareCount)} RSUs` : '';
-            const referenceValue = grant.reportedValue ?? (grant.shareCount && grant.grantDatePrice
-                ? grant.shareCount * grant.grantDatePrice : null);
-            const awardValue = referenceValue == null ? '' : `${fmtM(referenceValue)} at award`;
-            return [grant.label || 'Schwab grant', shares, awardValue, `${grant.termYears || 4}-year vesting`].filter(Boolean).join(' · ');
-        });
-        const pendingGrant = comp.grants.find(grant => grant.approvalPending);
-        if (pendingGrant) {
-            const conversion = pendingGrant.conversionPrice ? ` · ${fmtPrice(pendingGrant.conversionPrice)} conversion price` : '';
-            awardDetails.push(`New grants dated ${fmtDate(parseDate(pendingGrant.grantDate))}${conversion}. Subject to final approval. Exact installments await Schwab.`);
-        }
-        if (snapshot) {
-            awardDetails.push(`Focal statement projects ${fmtShares(snapshot.shares)} total unvested RSUs as of ${fmtDate(parseDate(snapshot.asOf))}. The estimates use grants with known schedules.`);
-        }
-        const compAwards = document.getElementById('compAwards');
-        compAwards.replaceChildren(...awardDetails.map(detail => {
-            const line = document.createElement('div');
-            line.textContent = detail;
-            return line;
-        }));
-        compAwards.classList.toggle('hidden', !awardDetails.length);
         document.getElementById('compCard').classList.remove('hidden');
     } else {
         document.getElementById('compCard').classList.add('hidden');
@@ -1153,16 +1130,15 @@ function render() {
     document.getElementById('scheduleCount').textContent =
         `${completedVests} of ${totalVests} vests complete`;
 
-    renderPaymentList();
+    renderPaymentList(s.comp?.events || []);
 }
 
-function renderPaymentList() {
+function renderPaymentList(compEvents) {
     const now    = today();
     const price  = stockData.price;
     const events = schedule.ev;
     const debits = getEscrowDebits(schedule);
     const sales  = getSales(schedule);
-    const compEvents = getCompEvents(schedule);
     let nextFound = false;
 
     let vestingIdx = 0;
@@ -1206,10 +1182,9 @@ function renderPaymentList() {
                 <div class="pi-info">
                     <div class="pi-row1">
                         <span class="pi-date">${fmtDate(date)}</span>
-                        <span class="pi-qlabel">${getQL(event.installment)}</span>
-                        <span class="badge badge-comp">Comp RSU</span>${daysBadge}
+                        <span class="badge badge-comp">NVIDIA</span>${daysBadge}
                     </div>
-                    <div class="pi-row2"><span data-grant-label></span>${compVestSharesLabel(event, price)}${event.confirmed === false ? ' · estimated vest date' : ''}</div>
+                    <div class="pi-row2">${compVestSharesLabel(event, price)}${event.dateEstimated ? ' · includes projected vesting' : ''}</div>
                 </div>
                 <div class="pi-value">${fmtM(amount)}</div>
             </div>`;
@@ -1308,6 +1283,8 @@ function renderPaymentList() {
             ? `<span class="badge badge-days">in ${daysTo}d</span>` : '';
         const escrBdg = isEscrow
             ? `<span class="badge badge-escrow">Escrow Release</span>` : '';
+        const acquisitionBdg = ev.kind === 'vesting'
+            ? `<span class="badge badge-acquisition">Gretel</span>` : '';
         const quarterLabel = idx === null ? '' : `<span class="pi-qlabel">${getQL(idx)}</span>`;
 
         return `<div class="${cls}">
@@ -1316,7 +1293,7 @@ function renderPaymentList() {
                 <div class="pi-row1">
                     <span class="pi-date">${ev.dateLabel || fmtDate(date)}</span>
                     ${quarterLabel}
-                    ${escrBdg}${daysBdg}
+                    ${acquisitionBdg}${escrBdg}${daysBdg}
                 </div>
                 <div class="pi-row2">${amtStr}</div>
             </div>
@@ -1324,13 +1301,7 @@ function renderPaymentList() {
         </div>`;
     }).join('');
 
-    const paymentList = document.getElementById('paymentList');
-    paymentList.innerHTML = html;
-    const compRows = rows.filter(row => row.type === 'comp');
-    paymentList.querySelectorAll('[data-grant-label]').forEach((label, index) => {
-        const grant = compRows[index].event.grantLabel;
-        label.textContent = grant ? `${grant} · ` : '';
-    });
+    document.getElementById('paymentList').innerHTML = html;
 }
 
 // ── UI flow ──────────────────────────────────────────────────────────────────
